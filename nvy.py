@@ -38,7 +38,7 @@ BG, PANEL, FG, MUTED, ACCENT = "#121212", "#1c1c1c", "#e6e6e6", "#8a8a8a", "#76b
 
 DEFAULTS = {
     "seconds": 30, "fps": 30, "mbps": 8, "encoder": "auto",
-    "hotkey": "f9", "autorec": True, "detected": None,
+    "hotkey": "f9", "autorec": True, "detected": None, "capture": "auto", "no_dd": False,
     "folder": str(Path.home() / "Videos" / "nVy"),
 }
 
@@ -139,10 +139,12 @@ class Recorder:
         return order
 
     @staticmethod
-    def _captures() -> list:
+    def _captures(wanted="auto", no_dd=False) -> list:
         if SYSTEM == "Windows":
-            # ddagrab captura por GPU (mucho menos CPU); gdigrab es el respaldo.
-            return ["ddagrab", "gdigrab"]
+            if wanted in ("ddagrab", "gdigrab"):
+                return [wanted]
+            # ddagrab captura por GPU (menos CPU); gdigrab es el respaldo.
+            return ["gdigrab"] if no_dd else ["ddagrab", "gdigrab"]
         if SYSTEM == "Linux":
             return ["x11grab"]
         raise RuntimeError("Sistema no soportado (solo Windows y Linux/X11).")
@@ -172,16 +174,23 @@ class Recorder:
                 str(out_dir / "seg_%06d.mkv")]
 
     @staticmethod
-    def _started(proc, d: Path, timeout=5.0) -> bool:
-        """Arrancó bien si ffmpeg sigue vivo y ya escribió el primer segmento."""
+    def _started(proc, d: Path, timeout=12.0) -> bool:
+        """Arrancó bien solo si ffmpeg sigue vivo y ya cerró un segmento completo
+        (el primer archivo se crea al instante aunque la captura falle)."""
         end = time.time() + timeout
         while time.time() < end:
             if proc.poll() is not None:
                 return False
-            if any(d.glob("seg_*.mkv")):
+            if (d / "seg_000001.mkv").exists():
                 return True
             time.sleep(0.2)
         return False
+
+    def log_tail(self) -> str:
+        try:
+            return (self.dir / "ffmpeg.log").read_text(errors="ignore")[-250:].strip()
+        except Exception:
+            return ""
 
     def start(self, cfg: dict, cached=None):
         ffmpeg = find_ffmpeg()
@@ -194,7 +203,7 @@ class Recorder:
         for enc in self._encoders(cfg["encoder"], cached):
             if cfg["encoder"] == "auto" and not self._works(ffmpeg, enc, cfg["mbps"]):
                 continue
-            for cap in self._captures():
+            for cap in self._captures(cfg.get("capture", "auto"), cfg.get("no_dd", False)):
                 d = Path(tempfile.mkdtemp(prefix="nvy_"))
                 log_path = d / "ffmpeg.log"
                 with open(log_path, "wb") as log:
@@ -282,7 +291,6 @@ class App:
 
         self.root = tk.Tk()
         self.root.title(APP)
-        self.root.geometry("420x560")
         self.root.resizable(False, False)
         self.root.configure(bg=BG)
         self.logo_img = self.win_icon = None
@@ -352,6 +360,7 @@ class App:
         self.v_fps = tk.StringVar(value=str(self.cfg["fps"]))
         self.v_mbps = tk.IntVar(value=self.cfg["mbps"])
         self.v_enc = tk.StringVar(value=self.cfg["encoder"])
+        self.v_cap = tk.StringVar(value=self.cfg.get("capture", "auto"))
         self.v_key = tk.StringVar(value=self.cfg["hotkey"])
         self.v_dir = tk.StringVar(value=self.cfg["folder"])
         self.v_auto = tk.BooleanVar(value=self.cfg["autorec"])
@@ -363,8 +372,9 @@ class App:
             ("Calidad (Mbps)", ttk.Spinbox(box, from_=2, to=50, textvariable=self.v_mbps, width=12)),
             ("Codificador", ttk.Combobox(box, textvariable=self.v_enc, state="readonly", width=10,
                                          values=["auto", "h264_nvenc", "h264_amf", "h264_qsv", "libx264"])),
-            ("Atajo", tk.Entry(box, textvariable=self.v_key, bg=PANEL, fg=FG, relief="flat",
-                               insertbackground=FG, width=13)),
+            ("Captura", ttk.Combobox(box, textvariable=self.v_cap, state="readonly", width=10,
+                                     values=["auto", "ddagrab", "gdigrab"])),
+            ("Atajo", self._hotkey_row(box)),
         ]
         for i, (label, w) in enumerate(rows):
             tk.Label(box, text=label, fg=FG, bg=BG, font=("Segoe UI", 9)).grid(
@@ -383,6 +393,8 @@ class App:
                        bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG,
                        activeforeground=FG, font=("Segoe UI", 9)).pack(anchor="w", padx=18, pady=(8, 0))
         self._btn(self.root, "Guardar ajustes", self.apply_settings).pack(fill="x", padx=22, pady=10)
+        self.root.update_idletasks()
+        self.root.geometry(f"420x{self.root.winfo_reqheight() + 8}")
 
     # ---- acciones ----
     def _collect(self) -> dict:
@@ -393,6 +405,8 @@ class App:
             "folder": self.v_dir.get().strip() or DEFAULTS["folder"],
             "autorec": bool(self.v_auto.get()),
             "detected": self.cfg.get("detected"),
+            "capture": self.v_cap.get(),
+            "no_dd": False if self.v_cap.get() != self.cfg.get("capture") else self.cfg.get("no_dd", False),
         }
 
     def pick_folder(self):
@@ -420,6 +434,38 @@ class App:
         if self.active:
             self._stop()
             self.root.after(300, self.toggle)
+
+    def _hotkey_row(self, parent):
+        fr = tk.Frame(parent, bg=BG)
+        self.key_entry = tk.Entry(fr, textvariable=self.v_key, state="readonly", width=11,
+                                  readonlybackground=PANEL, fg=FG, relief="flat",
+                                  justify="center")
+        self.key_entry.pack(side="left", ipady=2)
+        self.key_btn = tk.Button(fr, text="Cambiar", command=self.capture_hotkey,
+                                 bg=PANEL, fg=ACCENT, relief="flat", bd=0, padx=8,
+                                 cursor="hand2", activebackground="#2a2a2a",
+                                 activeforeground=ACCENT, font=("Segoe UI", 9, "bold"))
+        self.key_btn.pack(side="left", padx=(6, 0))
+        return fr
+
+    def capture_hotkey(self):
+        """Escucha la próxima combinación de teclas (Alt+Ñ, Ctrl+Shift+R, F8...)."""
+        self.key_btn.config(state="disabled")
+        self.v_key.set("pulsa teclas…")
+        if self.hk is not None:  # evita que el atajo viejo se dispare mientras eliges
+            try:
+                keyboard.remove_hotkey(self.hk)
+            except Exception:
+                pass
+            self.hk = None
+
+        def run():
+            try:
+                combo = keyboard.read_hotkey(suppress=False)
+                self.q.put(("hotkey", combo))
+            except Exception as e:
+                self.q.put(("hotkey_fail", str(e)))
+        threading.Thread(target=run, daemon=True).start()
 
     def _bind_hotkey(self):
         try:
@@ -519,6 +565,18 @@ class App:
                 elif k == "show":
                     self.root.deiconify()
                     self.root.lift()
+                elif k == "hotkey":
+                    self.v_key.set(m[1])
+                    self.cfg["hotkey"] = m[1]
+                    save_config(self.cfg)
+                    self._bind_hotkey()
+                    self.key_btn.config(state="normal")
+                    self.note.config(text=f"Atajo guardado: {m[1].upper()}")
+                elif k == "hotkey_fail":
+                    self.v_key.set(self.cfg["hotkey"])
+                    self._bind_hotkey()
+                    self.key_btn.config(state="normal")
+                    self.note.config(text="No se pudo leer el atajo: " + m[1])
                 elif k == "save":
                     self.save_clip()
                 elif k == "quit":
@@ -528,9 +586,18 @@ class App:
             pass
         if self.active and not self.rec.running():
             self.active = False
+            err = self.rec.log_tail()
+            was_dd = self.rec.capture == "ddagrab"
+            self.rec.stop()
             self.status.config(text="●  Detenido", fg=MUTED)
             self.toggle_btn.config(text="Iniciar grabación", state="normal")
-            self.note.config(text="La captura se detuvo inesperadamente.")
+            if was_dd and self.cfg.get("capture", "auto") == "auto":
+                self.cfg["no_dd"] = True
+                save_config(self.cfg)
+                self.note.config(text="Cambiando a captura compatible…")
+                self.root.after(600, self.toggle)
+            else:
+                self.note.config(text="La captura se detuvo inesperadamente. " + err)
         self.root.after(250, self._poll)
 
     def run(self):
