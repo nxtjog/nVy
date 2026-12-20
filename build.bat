@@ -1,6 +1,7 @@
 @echo off
-REM Compila nVy.exe portable (un solo archivo, con FFmpeg y logo dentro).
+REM Compila nVy en tu PC (carpeta dist\nVy con nVy.exe).
 REM Requisitos: Python 3.9+ y ffmpeg.exe en esta carpeta.
+REM Si hay un sonido.mp3 (o .wav) en esta carpeta, se incluye y suena al clipear.
 
 if not exist ffmpeg.exe (
   echo Falta ffmpeg.exe en esta carpeta.
@@ -10,10 +11,14 @@ if not exist ffmpeg.exe (
 )
 
 pip install -r requirements.txt pyinstaller || goto :error
-pyinstaller --noconsole --onefile --name nVy --icon nvy.ico --add-data "logo.png;." --add-data "ffmpeg.exe;." nvy.py || goto :error
+
+set SND=
+for %%e in (mp3 wav ogg m4a aac flac) do if exist sonido.%%e set SND=--add-data "sonido.%%e;."
+
+pyinstaller --noconsole --name nVy --icon nvy.ico --add-data "logo.png;." --add-data "ffmpeg.exe;." --collect-all pyaudiowpatch %SND% nvy.py || goto :error
 
 echo.
-echo Listo: dist\nVy.exe
+echo Listo: dist\nVy\nVy.exe
 pause
 exit /b 0
 

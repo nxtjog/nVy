@@ -1,0 +1,55 @@
+name: Compilar nVy
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Descargar FFmpeg
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_tmp
+          $exe = Get-ChildItem ffmpeg_tmp -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item $exe.FullName .\ffmpeg.exe
+
+      - name: Instalar dependencias
+        shell: pwsh
+        run: |
+          pip install -r requirements.txt pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # Sin esta libreria el clip sale SIN el audio del PC: si falta, la compilacion falla.
+          python -c "import pyaudiowpatch; print('PyAudioWPatch OK')"
+          if ($LASTEXITCODE -ne 0) { Write-Error 'Falta PyAudioWPatch'; exit 1 }
+
+      - name: Compilar nVy (carpeta)
+        shell: pwsh
+        run: |
+          $a = @("--noconsole", "--name", "nVy", "--icon", "nvy.ico",
+                 "--add-data", "logo.png;.", "--add-data", "ffmpeg.exe;.",
+                 "--collect-all", "pyaudiowpatch")
+          # Si hay un sonido.mp3 (o .wav/.ogg/.m4a) en la raiz del repo, suena al clipear
+          $snd = Get-ChildItem -Path . -Filter "sonido.*" -File | Select-Object -First 1
+          if ($snd) {
+            Write-Host "Incluyo el sonido: $($snd.Name)"
+            $a += @("--add-data", "$($snd.Name);.")
+          } else {
+            Write-Host "No hay sonido.* en el repo: se usara un sonido de respaldo"
+          }
+          pyinstaller @a nvy.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Test-Path dist\nVy\nVy.exe)) { Write-Error 'No se genero nVy.exe'; exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nVy
+          path: dist/nVy
