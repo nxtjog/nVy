@@ -1,3 +1,4 @@
 keyboard
 pystray
 pillow
+PyAudioWPatch; sys_platform == "win32"
